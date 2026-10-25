@@ -25,14 +25,9 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
             
-            <!-- USB device attachment. -->
-            <intent-filter>
-                <action android:name="android.hardware.usb.action.USB_DEVICE_ATTACHED" />
-            </intent-filter>
-            
-            <meta-data
-                android:name="android.hardware.usb.action.USB_DEVICE_ATTACHED"
-                android:resource="@xml/device_filter" />
+            <!-- Camera2 hotplug is handled by the capture session. Direct UVC
+                 uses explicit UsbManager permission; do not register a global
+                 USB attach Activity that causes an app chooser on every insert. -->
         </activity>
         
     </application>

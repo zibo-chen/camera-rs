@@ -158,6 +158,61 @@ fn checked_pixel_count(width: u32, height: u32) -> Option<usize> {
     width.checked_mul(height)
 }
 
+/// Formats USB descriptor text for display without changing device identity.
+/// Missing product names fall back to VID:PID; repeated manufacturer text is omitted.
+pub fn usb_camera_name(
+    manufacturer: Option<&str>,
+    product: Option<&str>,
+    vid: u16,
+    pid: u16,
+) -> String {
+    fn clean(value: Option<&str>) -> Option<String> {
+        let value = value?
+            .chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .collect::<String>();
+        let value = value.split_whitespace().collect::<Vec<_>>().join(" ");
+        (!value.is_empty()).then_some(value)
+    }
+    let manufacturer = clean(manufacturer);
+    let product = clean(product).unwrap_or_else(|| format!("USB Camera ({vid:04x}:{pid:04x})"));
+    match manufacturer {
+        Some(mfr) if !product.to_lowercase().contains(&mfr.to_lowercase()) => {
+            format!("{mfr} {product}")
+        }
+        _ => product,
+    }
+}
+
+#[cfg(test)]
+mod usb_name_tests {
+    use super::usb_camera_name;
+
+    #[test]
+    fn descriptor_names_are_readable_with_safe_fallbacks() {
+        assert_eq!(
+            usb_camera_name(Some("ZXHY"), Some("USB Camera"), 0x0bda, 0x4187),
+            "ZXHY USB Camera"
+        );
+        assert_eq!(
+            usb_camera_name(Some("SHUNCCM"), Some("shunccm"), 1, 2),
+            "shunccm"
+        );
+        assert_eq!(
+            usb_camera_name(Some("  ZXHY\n"), Some(" USB\0 Camera "), 1, 2),
+            "ZXHY USB Camera"
+        );
+        assert_eq!(
+            usb_camera_name(None, Some(" "), 0x0bda, 0x4187),
+            "USB Camera (0bda:4187)"
+        );
+        assert_eq!(
+            usb_camera_name(Some("ZXHY"), None, 1, 2),
+            "ZXHY USB Camera (0001:0002)"
+        );
+    }
+}
+
 /// Camera device information.
 #[derive(Debug, Clone)]
 pub struct CameraDeviceInfo {

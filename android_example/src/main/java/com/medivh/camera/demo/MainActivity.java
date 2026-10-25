@@ -311,9 +311,27 @@ public final class MainActivity extends Activity {
                 overlayResolution.setText(width + " × " + height);
             });
             long started = SystemClock.elapsedRealtimeNanos(), lastStats = started, frames = 0;
+            boolean recovering = false;
             while (running.get()) {
-                camera.nextFrameArgb(buffer, 1500);
+                try {
+                    camera.nextFrameArgb(buffer, 1500);
+                } catch (CameraException failure) {
+                    if ("camera2".equals(backend) && "timeout".equals(failure.code()) && running.get()) {
+                        recovering = true;
+                        runOnUiThread(() -> {
+                            preview.setImageDrawable(null);
+                            previewPlaceholder.setVisibility(View.VISIBLE);
+                            showStatus("等待摄像头重新连接…");
+                        });
+                        continue;
+                    }
+                    throw failure;
+                }
                 if (!running.get()) break;
+                if (recovering) {
+                    recovering = false;
+                    runOnUiThread(() -> showStatus(backend + " · 运行中"));
+                }
                 frames++;
                 if (!previewDisabled.get() && previewPending.compareAndSet(false, true)) {
                     Bitmap bitmap = bitmaps[bitmapIndex];

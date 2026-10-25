@@ -178,16 +178,17 @@ impl UvcDevice {
     /// Converts the device into public device information.
     pub fn to_device_info(&self, index: u32) -> Result<CameraDeviceInfo> {
         let desc = self.get_descriptor()?;
-        let name = desc.product().unwrap_or_else(|| {
-            format!(
-                "UVC Camera {:04x}:{:04x}",
-                desc.vendor_id(),
-                desc.product_id()
-            )
-        });
-        let description = desc
-            .manufacturer()
-            .unwrap_or_else(|| "USB Video Device".to_string());
+        let name = crate::usb_camera_name(
+            desc.manufacturer().as_deref(),
+            desc.product().as_deref(),
+            desc.vendor_id(),
+            desc.product_id(),
+        );
+        let description = format!(
+            "USB Video Device · VID:PID {:04x}:{:04x}",
+            desc.vendor_id(),
+            desc.product_id()
+        );
 
         let mut info = CameraDeviceInfo::new(index, name, description);
         info.vendor_id = Some(desc.vendor_id());

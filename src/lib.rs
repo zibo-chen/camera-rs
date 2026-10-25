@@ -97,6 +97,7 @@ pub use traits::StreamStats;
 pub(crate) use traits::{CameraControl, CameraManager, StreamingCamera};
 /// Result type returned by all core camera operations.
 pub type CameraResult<T> = std::result::Result<T, CameraError>;
+pub use types::usb_camera_name;
 pub(crate) use types::{CameraConfig, VideoFormat};
 #[cfg(feature = "runtime-tokio")]
 pub(crate) use types::{

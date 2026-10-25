@@ -1905,7 +1905,7 @@ impl CaptureSession {
                 if !retrying && inner.hub.recovery_trigger(policy.stall_timeout).is_none() {
                     continue;
                 }
-                attempt += 1;
+                attempt = attempt.saturating_add(1);
                 inner.set_state(SessionState::Recovering { attempt });
                 inner.hub.begin_recovery();
                 let force_reopen =

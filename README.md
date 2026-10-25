@@ -175,3 +175,5 @@ See [API contracts](docs/API.md), [architecture](docs/ARCHITECTURE.md), [build i
 Copyright (c) 2026 ChenZibo. Licensed under either the MIT License or the
 Apache License, Version 2.0, at your option. See [third-party notices](THIRD_PARTY.md)
 for bundled dependency terms.
+
+Android removable-camera recovery and USB host manifest policy: [Android hotplug](docs/ANDROID_HOTPLUG.md).

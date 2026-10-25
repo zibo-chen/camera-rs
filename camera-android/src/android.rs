@@ -170,20 +170,8 @@ pub fn usb_manager_scan() -> Result<Vec<CameraDeviceInfo>> {
             .ok()
             .flatten();
 
-        // Prefer the product name, then manufacturer plus VID:PID.
-        let display_name = if let Some(ref name) = product_name {
-            if !name.is_empty() {
-                name.clone()
-            } else if let Some(ref mfr) = manufacturer {
-                format!("{} Camera", mfr)
-            } else {
-                format!("USB Camera {:04X}:{:04X}", vid, pid)
-            }
-        } else if let Some(ref mfr) = manufacturer {
-            format!("{} Camera", mfr)
-        } else {
-            format!("USB Camera {:04X}:{:04X}", vid, pid)
-        };
+        let display_name =
+            camera::usb_camera_name(manufacturer.as_deref(), product_name.as_deref(), vid, pid);
 
         log::debug!(
             "Found UVC device: {} (VID:{:04X} PID:{:04X}, Manufacturer: {:?}, Serial: {:?}, USB: {:?})",
@@ -193,12 +181,29 @@ pub fn usb_manager_scan() -> Result<Vec<CameraDeviceInfo>> {
         result.push(CameraDeviceInfo {
             index: result.len() as u32,
             name: display_name.clone(),
-            description: format!("USB Camera VID:{:04X} PID:{:04X}", vid, pid),
+            description: format!("VID:PID {vid:04x}:{pid:04x} · {device_path}"),
             vendor_id: Some(vid),
             product_id: Some(pid),
             serial_number,
             device_path: Some(device_path),
         });
+    }
+
+    // Preserve scan order and IDs; decorate only ambiguous display names.
+    let names: Vec<String> = result.iter().map(|d| d.name.to_lowercase()).collect();
+    for device in &mut result {
+        if names
+            .iter()
+            .filter(|name| **name == device.name.to_lowercase())
+            .count()
+            > 1
+        {
+            let path = device.device_path.as_deref().unwrap_or_default();
+            device.name.push_str(&format!(
+                " · USB {}",
+                path.trim_start_matches("/dev/bus/usb/")
+            ));
+        }
     }
 
     log::info!("Found {} UVC cameras", result.len());

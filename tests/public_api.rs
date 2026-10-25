@@ -1182,3 +1182,84 @@ fn invalid_backend_options_are_structured_errors() {
         .unwrap_err();
     assert_eq!(error.kind(), camera::CameraErrorKind::InvalidArgument);
 }
+
+// A USB cable can remain unplugged longer than a finite retry budget. Keep the
+// original subscription alive, but never let an old recovery restart a closed session.
+#[tokio::test]
+async fn hotplug_waits_for_reinsert_and_recovers_repeatedly_on_the_same_receiver() {
+    let emitting = Arc::new(AtomicBool::new(true));
+    let disconnecting = Arc::new(AtomicBool::new(false));
+    let starts = Arc::new(AtomicUsize::new(0));
+    let system = CameraSystem::builder()
+        .register_backend(ActivityProvider {
+            emitting: emitting.clone(),
+            disconnecting: disconnecting.clone(),
+            starts: starts.clone(),
+        })
+        .backend_policy(BackendPolicy::Require(
+            BackendId::custom("com.example", "activity").unwrap(),
+        ))
+        .build()
+        .unwrap();
+    let mut device = system.open(DeviceSelector::Default).await.unwrap();
+    let mut policy = camera::ReconnectPolicy::hotplug();
+    policy.delay = Duration::from_millis(1);
+    policy.stall_timeout = Duration::from_millis(20);
+    let request = CaptureRequest::builder()
+        .exact_resolution(2, 1)
+        .preferred_formats([CaptureFormat::Rgb8])
+        .reconnect(policy)
+        .build()
+        .unwrap();
+    let session = device.start(request.clone()).await.unwrap();
+    let mut frames = session.subscribe(SubscriptionOptions::latest()).unwrap();
+    let mut epoch = frames
+        .next_timeout(Duration::from_secs(1))
+        .await
+        .unwrap()
+        .key
+        .session;
+    for _ in 0..2 {
+        let before = starts.load(Ordering::Acquire);
+        emitting.store(false, Ordering::Release);
+        disconnecting.store(true, Ordering::Release);
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while starts.load(Ordering::Acquire) < before + 12 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("hotplug must not give up after ten attempts");
+        assert!(matches!(
+            session.state(),
+            camera::SessionState::Recovering { .. }
+        ));
+        assert!(session.latest().is_none());
+        emitting.store(true, Ordering::Release);
+        let frame = frames.next_timeout(Duration::from_secs(1)).await.unwrap();
+        assert!(frame.key.session > epoch);
+        epoch = frame.key.session;
+    }
+    emitting.store(false, Ordering::Release);
+    disconnecting.store(true, Ordering::Release);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    tokio::time::timeout(Duration::from_secs(1), session.close())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(frames
+        .next_timeout(Duration::from_millis(50))
+        .await
+        .is_err());
+    emitting.store(true, Ordering::Release);
+    let replacement = device.start(request).await.unwrap();
+    let before = starts.load(Ordering::Acquire);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(replacement.is_streaming());
+    assert_eq!(
+        starts.load(Ordering::Acquire),
+        before,
+        "closed recovery must not restart over replacement"
+    );
+    replacement.close().await.unwrap();
+}

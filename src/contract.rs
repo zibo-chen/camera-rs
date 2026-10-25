@@ -585,6 +585,11 @@ impl CaptureRequest {
         &self.preferred_formats
     }
 
+    /// Recovery policy, if capture should survive a temporary device loss.
+    pub fn reconnect_policy(&self) -> Option<&crate::ReconnectPolicy> {
+        self.reconnect.as_ref()
+    }
+
     /// Performs the `priority` operation.
     pub fn priority(&self) -> NegotiationPriority {
         self.priority

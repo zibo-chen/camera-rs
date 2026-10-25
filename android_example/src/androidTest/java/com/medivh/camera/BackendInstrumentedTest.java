@@ -124,6 +124,84 @@ public final class BackendInstrumentedTest {
         }
         } finally { InstrumentationRegistry.getInstrumentation().runOnMainSync(activity::finish); }
     }
+    /** Scan metadata without opening a stream or requesting USB permission. */
+    @Test public void usbNamesAreReadableWithoutOpeningCamera() throws Exception {
+        Context context = InstrumentationRegistry.getInstrumentation().getTargetContext();
+        MedivhCameraBridge.nativeInitWithContext(context);
+        JSONArray devices = new JSONArray(MedivhCameraBridge.nativeDevices("uvc"));
+        assertTrue("No USB video devices to validate", devices.length() > 0);
+        Set<String> names = new HashSet<>();
+        for (int i = 0; i < devices.length(); i++) {
+            JSONObject device = devices.getJSONObject(i);
+            assertTrue(device.getString("id").startsWith("/dev/bus/usb/"));
+            String name = device.getString("name");
+            assertFalse(name.trim().isEmpty());
+            assertFalse("Raw device path must not be the display name", name.startsWith("/dev/"));
+            assertTrue("Duplicate names must identify the USB address", names.add(name));
+            assertTrue(device.getString("description").contains("VID:PID"));
+        }
+        record(new JSONObject().put("usbNames", devices));
+    }
+
+    /** External harness toggles only the selected USB device after hotplug-ready. */
+    @Test public void camera2HotplugRecoversWithoutRestartingTheReader() throws Exception {
+        Context context = InstrumentationRegistry.getInstrumentation().getTargetContext();
+        Intent launch = context.getPackageManager().getLaunchIntentForPackage(context.getPackageName());
+        launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        launch.putExtra("skipAutoScan", true);
+        Activity activity = InstrumentationRegistry.getInstrumentation().startActivitySync(launch);
+        MedivhCameraBridge.nativeInitWithContext(context);
+        long handle = 0;
+        File ready = new File(context.getFilesDir(), "hotplug-ready");
+        File recovered = new File(context.getFilesDir(), "hotplug-recovered");
+        ready.delete(); recovered.delete();
+        try {
+            JSONArray devices = devicesWithHotplugRetry("camera2");
+            assertTrue("Camera2 device missing", devices.length() > 0);
+            String id = InstrumentationRegistry.getArguments().getString("deviceId", devices.getJSONObject(0).getString("id"));
+            handle = MedivhCameraBridge.nativeOpen("camera2", id);
+            JSONObject config = new JSONObject(MedivhCameraBridge.nativeStart(handle, 640, 480, 30, 1, true));
+            ByteBuffer bytes = ByteBuffer.allocateDirect(config.getInt("width") * config.getInt("height") * 4 + 65536);
+            JSONObject first = new JSONObject(MedivhCameraBridge.nativeNextFrame(handle, bytes, 3000));
+            long epoch = first.getLong("session");
+            long sequence = first.getLong("sequence");
+            int required = Integer.parseInt(InstrumentationRegistry.getArguments().getString("hotplugCycles", "3"));
+            int cycles = 0, timeouts = 0;
+            assertTrue(ready.createNewFile());
+            record(new JSONObject().put("hotplugReady", true).put("deviceId", id).put("session", epoch));
+            long deadline = SystemClock.elapsedRealtime() + 180000;
+            while (cycles < required && SystemClock.elapsedRealtime() < deadline) {
+                JSONObject frame;
+                try { frame = new JSONObject(MedivhCameraBridge.nativeNextFrame(handle, bytes, 500)); }
+                catch (CameraException failure) {
+                    if (!"timeout".equals(failure.code())) throw failure;
+                    timeouts++;
+                    continue;
+                }
+                long nextEpoch = frame.getLong("session"), nextSequence = frame.getLong("sequence");
+                if (nextEpoch != epoch) {
+                    assertTrue("No observed frame gap during disconnect", timeouts > 0);
+                    assertTrue("Old frame epoch", nextEpoch > epoch);
+                    cycles++;
+                    record(new JSONObject().put("hotplugRecovered", cycles).put("session", nextEpoch).put("timeouts", timeouts).put("frame", frame));
+                    try (FileOutputStream output = new FileOutputStream(recovered)) {
+                        output.write(Integer.toString(cycles).getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                    }
+                    timeouts = 0;
+                } else assertTrue("Repeated frame", nextSequence > sequence);
+                epoch = nextEpoch; sequence = nextSequence;
+            }
+            assertEquals("Not every disconnect recovered", required, cycles);
+            MedivhCameraBridge.nativeStop(handle);
+            final long stopped = handle;
+            mustFail(() -> MedivhCameraBridge.nativeNextFrame(stopped, bytes, 200));
+            record(new JSONObject().put("hotplugPassed", true).put("cycles", cycles));
+        } finally {
+            if (handle != 0) MedivhCameraBridge.nativeClose(handle);
+            InstrumentationRegistry.getInstrumentation().runOnMainSync(activity::finish);
+        }
+    }
+
     private void captureCycle() throws Exception {
         Bundle args = InstrumentationRegistry.getArguments();
         Context context = InstrumentationRegistry.getInstrumentation().getTargetContext();

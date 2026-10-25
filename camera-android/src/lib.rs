@@ -433,7 +433,6 @@ fn start_handle(
     } else {
         builder = builder.preferred_resolution(width as u32, height as u32);
     }
-    let request = builder.build()?;
     let _gate = handle
         .lifecycle
         .lock()
@@ -443,7 +442,10 @@ fn start_handle(
     }
     let session = runtime().block_on(async {
         let mut camera = handle.camera.lock().await;
-        camera.start(request).await
+        if camera.device().id.backend() == &BackendId::CAMERA2 {
+            builder = builder.reconnect(camera::ReconnectPolicy::hotplug());
+        }
+        camera.start(builder.build()?).await
     })?;
     handle.native_output.store(native_output, Ordering::Release);
     let config = session.negotiated();

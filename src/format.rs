@@ -164,6 +164,18 @@ pub struct ReconnectPolicy {
     /// Maximum interval without a frame before recovery.
     pub stall_timeout: Duration,
 }
+impl ReconnectPolicy {
+    /// Wait for a removable camera to return until the session is explicitly
+    /// closed. Each attempt has a first-frame deadline and retries are paced.
+    /// Reopening retains the native device identity; it never selects another
+    /// camera by enumeration index. USB permission FDs must be reopened by the host.
+    pub fn hotplug() -> Self {
+        Self {
+            max_attempts: None,
+            ..Self::default()
+        }
+    }
+}
 impl Default for ReconnectPolicy {
     fn default() -> Self {
         Self {
