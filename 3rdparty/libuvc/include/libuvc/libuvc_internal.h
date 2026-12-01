@@ -246,6 +246,7 @@ struct uvc_stream_handle {
   /* listeners may only access hold*, and only when holding a
    * lock on cb_mutex (probably signaled with cb_cond) */
   uint8_t fid;
+  uint8_t frame_damaged;
   uint32_t seq, hold_seq;
   uint32_t pts, hold_pts;
   uint32_t last_scr, hold_last_scr;
@@ -258,7 +259,6 @@ struct uvc_stream_handle {
   uvc_frame_callback_t *user_cb;
   void *user_ptr;
   struct libusb_transfer *transfers[LIBUVC_NUM_TRANSFER_BUFS];
-  uint8_t *transfer_bufs[LIBUVC_NUM_TRANSFER_BUFS];
   struct uvc_frame frame;
   size_t frame_data_capacity, frame_metadata_capacity;
   enum uvc_frame_format frame_format;

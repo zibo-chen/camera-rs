@@ -39,6 +39,9 @@
 #include "libuvc/libuvc.h"
 #include "libuvc/libuvc_internal.h"
 #include "errno.h"
+#if defined(__ANDROID_API__)
+#include <android/log.h>
+#endif
 
 #ifdef _MSC_VER
 
@@ -657,6 +660,15 @@ uvc_error_t uvc_probe_still_ctrl(
   return res;
 }
 
+static void _uvc_advance_frame(uvc_stream_handle_t *strmh) {
+  strmh->seq++;
+  strmh->got_bytes = 0;
+  strmh->meta_got_bytes = 0;
+  strmh->last_scr = 0;
+  strmh->pts = 0;
+  strmh->frame_damaged = 0;
+}
+
 /** @internal
  * @brief Swap the working buffer with the presented buffer and notify consumers
  */
@@ -685,11 +697,7 @@ void _uvc_swap_buffers(uvc_stream_handle_t *strmh) {
   pthread_cond_broadcast(&strmh->cb_cond);
   pthread_mutex_unlock(&strmh->cb_mutex);
 
-  strmh->seq++;
-  strmh->got_bytes = 0;
-  strmh->meta_got_bytes = 0;
-  strmh->last_scr = 0;
-  strmh->pts = 0;
+  _uvc_advance_frame(strmh);
 }
 
 /** @internal
@@ -736,6 +744,8 @@ void _uvc_process_payload(uvc_stream_handle_t *strmh, uint8_t *payload, size_t p
 
     if (header_len > payload_len) {
       UVC_DEBUG("bogus packet: actual_len=%zd, header_len=%zd\n", payload_len, header_len);
+      if (strmh->got_bytes != 0)
+        strmh->frame_damaged = 1;
       return;
     }
 
@@ -753,19 +763,27 @@ void _uvc_process_payload(uvc_stream_handle_t *strmh, uint8_t *payload, size_t p
 
     header_info = payload[1];
 
-    if (header_info & 0x40) {
-      UVC_DEBUG("bad packet: error bit set");
-      return;
-    }
-
-    if (strmh->fid != (header_info & 1) && strmh->got_bytes != 0) {
-      /* The frame ID bit was flipped, but we have image data sitting
-         around from prior transfers. This means the camera didn't send
-         an EOF for the last transfer of the previous frame. */
-      _uvc_swap_buffers(strmh);
+    if (strmh->fid != (header_info & 1)) {
+      if (strmh->frame_damaged)
+        _uvc_advance_frame(strmh);
+      else if (strmh->got_bytes != 0)
+        /* The camera didn't send EOF for the previous frame. */
+        _uvc_swap_buffers(strmh);
     }
 
     strmh->fid = header_info & 1;
+
+    if (header_info & 0x40) {
+      UVC_DEBUG("bad packet: error bit set");
+      strmh->frame_damaged = 1;
+    }
+
+    if (strmh->frame_damaged) {
+      /* Discard the assembled bytes at EOF, or at the next FID if EOF is lost. */
+      if (header_info & (1 << 1))
+        _uvc_advance_frame(strmh);
+      return;
+    }
 
     if (header_info & (1 << 2)) {
       strmh->pts = DW_TO_INT(payload + variable_offset);
@@ -788,7 +806,7 @@ void _uvc_process_payload(uvc_stream_handle_t *strmh, uint8_t *payload, size_t p
     }
   }
 
-  if (data_len > 0) {
+  if (data_len > 0 && !strmh->frame_damaged) {
     if (strmh->got_bytes + data_len > strmh->cur_ctrl.dwMaxVideoFrameSize)
       data_len = strmh->cur_ctrl.dwMaxVideoFrameSize - strmh->got_bytes; /* Avoid overflow. */
     memcpy(strmh->outbuf + strmh->got_bytes, payload + header_len, data_len);
@@ -798,6 +816,26 @@ void _uvc_process_payload(uvc_stream_handle_t *strmh, uint8_t *payload, size_t p
       _uvc_swap_buffers(strmh);
     }
   }
+}
+
+static void _uvc_free_transfer(uvc_stream_handle_t *strmh, int index) {
+  struct libusb_transfer *transfer = strmh->transfers[index];
+  if (!transfer) return;
+  free(transfer->buffer);
+  libusb_free_transfer(transfer);
+  strmh->transfers[index] = NULL;
+}
+
+static void _uvc_retire_transfer(uvc_stream_handle_t *strmh, struct libusb_transfer *transfer) {
+  pthread_mutex_lock(&strmh->cb_mutex);
+  for (int i = 0; i < LIBUVC_NUM_TRANSFER_BUFS; ++i) {
+    if (strmh->transfers[i] == transfer) {
+      _uvc_free_transfer(strmh, i);
+      break;
+    }
+  }
+  pthread_cond_broadcast(&strmh->cb_cond);
+  pthread_mutex_unlock(&strmh->cb_mutex);
 }
 
 /** @internal
@@ -810,8 +848,6 @@ void _uvc_process_payload(uvc_stream_handle_t *strmh, uint8_t *payload, size_t p
  */
 void LIBUSB_CALL _uvc_stream_callback(struct libusb_transfer *transfer) {
   uvc_stream_handle_t *strmh = transfer->user_data;
-
-  int resubmit = 1;
 
   switch (transfer->status) {
   case LIBUSB_TRANSFER_COMPLETED:
@@ -830,6 +866,9 @@ void LIBUSB_CALL _uvc_stream_callback(struct libusb_transfer *transfer) {
 
         if (pkt->status != 0) {
           UVC_DEBUG("bad packet (isochronous transfer); status: %d", pkt->status);
+          /* A failed packet exposes no FID. Only poison an in-progress frame. */
+          if (strmh->got_bytes != 0)
+            strmh->frame_damaged = 1;
           continue;
         }
 
@@ -842,32 +881,10 @@ void LIBUSB_CALL _uvc_stream_callback(struct libusb_transfer *transfer) {
     break;
   case LIBUSB_TRANSFER_CANCELLED: 
   case LIBUSB_TRANSFER_ERROR:
-  case LIBUSB_TRANSFER_NO_DEVICE: {
-    int i;
+  case LIBUSB_TRANSFER_NO_DEVICE:
     UVC_DEBUG("not retrying transfer, status = %d", transfer->status);
-    pthread_mutex_lock(&strmh->cb_mutex);
-
-    /* Mark transfer as deleted. */
-    for(i=0; i < LIBUVC_NUM_TRANSFER_BUFS; i++) {
-      if(strmh->transfers[i] == transfer) {
-        UVC_DEBUG("Freeing transfer %d (%p)", i, transfer);
-        free(transfer->buffer);
-        libusb_free_transfer(transfer);
-        strmh->transfers[i] = NULL;
-        break;
-      }
-    }
-    if(i == LIBUVC_NUM_TRANSFER_BUFS ) {
-      UVC_DEBUG("transfer %p not found; not freeing!", transfer);
-    }
-
-    resubmit = 0;
-
-    pthread_cond_broadcast(&strmh->cb_cond);
-    pthread_mutex_unlock(&strmh->cb_mutex);
-
-    break;
-  }
+    _uvc_retire_transfer(strmh, transfer);
+    return;
   case LIBUSB_TRANSFER_TIMED_OUT:
   case LIBUSB_TRANSFER_STALL:
   case LIBUSB_TRANSFER_OVERFLOW:
@@ -875,53 +892,8 @@ void LIBUSB_CALL _uvc_stream_callback(struct libusb_transfer *transfer) {
     break;
   }
   
-  if ( resubmit ) {
-    if ( strmh->running ) {
-      int libusbRet = libusb_submit_transfer(transfer);
-      if (libusbRet < 0)
-      {
-        int i;
-        pthread_mutex_lock(&strmh->cb_mutex);
-
-        /* Mark transfer as deleted. */
-        for (i = 0; i < LIBUVC_NUM_TRANSFER_BUFS; i++) {
-          if (strmh->transfers[i] == transfer) {
-            UVC_DEBUG("Freeing failed transfer %d (%p)", i, transfer);
-            free(transfer->buffer);
-            libusb_free_transfer(transfer);
-            strmh->transfers[i] = NULL;
-            break;
-          }
-        }
-        if (i == LIBUVC_NUM_TRANSFER_BUFS) {
-          UVC_DEBUG("failed transfer %p not found; not freeing!", transfer);
-        }
-
-        pthread_cond_broadcast(&strmh->cb_cond);
-        pthread_mutex_unlock(&strmh->cb_mutex);
-      }
-    } else {
-      int i;
-      pthread_mutex_lock(&strmh->cb_mutex);
-
-      /* Mark transfer as deleted. */
-      for(i=0; i < LIBUVC_NUM_TRANSFER_BUFS; i++) {
-        if(strmh->transfers[i] == transfer) {
-          UVC_DEBUG("Freeing orphan transfer %d (%p)", i, transfer);
-          free(transfer->buffer);
-          libusb_free_transfer(transfer);
-          strmh->transfers[i] = NULL;
-          break;
-        }
-      }
-      if(i == LIBUVC_NUM_TRANSFER_BUFS ) {
-        UVC_DEBUG("orphan transfer %p not found; not freeing!", transfer);
-      }
-
-      pthread_cond_broadcast(&strmh->cb_cond);
-      pthread_mutex_unlock(&strmh->cb_mutex);
-    }
-  }
+  if (!strmh->running || libusb_submit_transfer(transfer) < 0)
+    _uvc_retire_transfer(strmh, transfer);
 }
 
 /** Begin streaming video from the camera into the callback function.
@@ -1070,9 +1042,8 @@ fail:
   return ret;
 }
 
-/* Android USB host controllers can reject large contiguous ISO URB buffers
- * with ENOMEM even when the global usbfs budget has room. Keep each Android
- * request within 16 KiB; retain the existing desktop packet limit. */
+/* Android hosts can reject larger ISO URBs even when usbfs has room. Keep the
+ * compatibility path within 16 KiB and retain the desktop packet limit. */
 static size_t _uvc_iso_packets_per_transfer(size_t frame_bytes, size_t packet_bytes) {
   size_t packets = (frame_bytes + packet_bytes - 1) / packet_bytes;
   size_t limit = 32;
@@ -1084,25 +1055,97 @@ static size_t _uvc_iso_packets_per_transfer(size_t frame_bytes, size_t packet_by
   return packets < limit ? packets : limit;
 }
 
-static uvc_error_t _uvc_submit_transfers(uvc_stream_handle_t *strmh) {
+static uvc_error_t _uvc_submit_transfers(uvc_stream_handle_t *strmh, int count) {
   int transfer_id;
   uvc_error_t ret = UVC_SUCCESS;
-  for (transfer_id = 0; transfer_id < LIBUVC_NUM_TRANSFER_BUFS; transfer_id++) {
+  for (transfer_id = 0; transfer_id < count; transfer_id++) {
     ret = libusb_submit_transfer(strmh->transfers[transfer_id]);
     if (ret != UVC_SUCCESS) break;
   }
   if (ret != UVC_SUCCESS) {
     int submitted = transfer_id;
-    for (; transfer_id < LIBUVC_NUM_TRANSFER_BUFS; transfer_id++) {
-      free(strmh->transfers[transfer_id]->buffer);
-      libusb_free_transfer(strmh->transfers[transfer_id]);
-      strmh->transfers[transfer_id] = NULL;
-    }
+    for (; transfer_id < count; transfer_id++)
+      _uvc_free_transfer(strmh, transfer_id);
     /* A partial queue can still stream. An empty queue cannot deliver a frame. */
     if (submitted > 0) ret = UVC_SUCCESS;
   }
   return ret;
 }
+
+static uvc_error_t _uvc_start_transfers(uvc_stream_handle_t *strmh, uint8_t endpoint,
+    size_t packet_bytes, size_t packet_count, int buffer_bytes, int count) {
+  libusb_device_handle *usb = strmh->devh->usb_devh;
+  for (int i = 0; i < count; ++i) {
+    struct libusb_transfer *transfer = libusb_alloc_transfer(packet_count);
+    uint8_t *buffer = transfer ? malloc(buffer_bytes) : NULL;
+    if (!buffer) {
+      if (transfer) libusb_free_transfer(transfer);
+      for (int j = 0; j < i; ++j) _uvc_free_transfer(strmh, j);
+      return UVC_ERROR_NO_MEM;
+    }
+    strmh->transfers[i] = transfer;
+    if (packet_count) {
+      libusb_fill_iso_transfer(transfer, usb, endpoint, buffer, buffer_bytes, packet_count,
+                               _uvc_stream_callback, strmh, 5000);
+      libusb_set_iso_packet_lengths(transfer, packet_bytes);
+    } else {
+      libusb_fill_bulk_transfer(transfer, usb, endpoint, buffer, buffer_bytes,
+                                _uvc_stream_callback, strmh, 5000);
+    }
+  }
+  return _uvc_submit_transfers(strmh, count);
+}
+
+static void _uvc_reset_stream(uvc_stream_handle_t *strmh) {
+  strmh->running = 1;
+  strmh->seq = 1;
+  strmh->hold_seq = 0;
+  strmh->last_polled_seq = 0;
+  strmh->fid = 0;
+  strmh->frame_damaged = 0;
+  strmh->got_bytes = strmh->hold_bytes = 0;
+  strmh->meta_got_bytes = strmh->meta_hold_bytes = 0;
+  strmh->pts = 0;
+  strmh->last_scr = 0;
+  strmh->user_cb = NULL;
+  strmh->user_ptr = NULL;
+}
+
+#ifdef __ANDROID__
+#define UVC_ANDROID_ISO_BATCH_PACKETS 16
+/* Group high-speed microframes per completion where the host supports it.
+ * Preserve the original queue depth and verify delivery, since usbfs can
+ * accept a queue that never publishes. */
+static uvc_error_t _uvc_start_batched_iso(uvc_stream_handle_t *strmh, uint8_t endpoint,
+    size_t packet_bytes, size_t normal_packets, size_t frame_bytes) {
+  const size_t packets = UVC_ANDROID_ISO_BATCH_PACKETS;
+  if (normal_packets >= packets || frame_bytes <= packet_bytes * (packets - 1))
+    return UVC_ERROR_NOT_SUPPORTED;
+  const int count = (LIBUVC_NUM_TRANSFER_BUFS * normal_packets + packets - 1) / packets;
+  uvc_error_t ret = _uvc_start_transfers(strmh, endpoint, packet_bytes, packets,
+                                         packets * packet_bytes, count);
+  if (ret != UVC_SUCCESS) return ret;
+  struct timespec deadline;
+  int wait_status = clock_gettime(CLOCK_REALTIME, &deadline);
+  if (!wait_status) {
+    deadline.tv_nsec += 750000000;
+    if (deadline.tv_nsec >= 1000000000) {
+      ++deadline.tv_sec;
+      deadline.tv_nsec -= 1000000000;
+    }
+  }
+  pthread_mutex_lock(&strmh->cb_mutex);
+  while (!wait_status && !strmh->hold_seq)
+    wait_status = pthread_cond_timedwait(&strmh->cb_cond, &strmh->cb_mutex, &deadline);
+  int delivered = strmh->hold_seq != 0;
+  pthread_mutex_unlock(&strmh->cb_mutex);
+  if (delivered) return UVC_SUCCESS;
+
+  uvc_stream_stop(strmh);
+  _uvc_reset_stream(strmh);
+  return UVC_ERROR_TIMEOUT;
+}
+#endif
 
 /** Begin streaming video from the stream into the callback function.
  * @ingroup streaming
@@ -1126,10 +1169,6 @@ uvc_error_t uvc_stream_start(
   uvc_format_desc_t *format_desc;
   uvc_stream_ctrl_t *ctrl;
   uvc_error_t ret;
-  /* Total amount of data per transfer */
-  size_t total_transfer_size = 0;
-  struct libusb_transfer *transfer;
-  int transfer_id;
 
   ctrl = &strmh->cur_ctrl;
 
@@ -1140,11 +1179,7 @@ uvc_error_t uvc_stream_start(
     return UVC_ERROR_BUSY;
   }
 
-  strmh->running = 1;
-  strmh->seq = 1;
-  strmh->fid = 0;
-  strmh->pts = 0;
-  strmh->last_scr = 0;
+  _uvc_reset_stream(strmh);
 
   frame_desc = uvc_find_frame_desc_stream(strmh, ctrl->bFormatIndex, ctrl->bFrameIndex);
   if (!frame_desc) {
@@ -1215,13 +1250,12 @@ uvc_error_t uvc_stream_start(
         }
       }
 
-      if (endpoint_bytes_per_packet >= config_bytes_per_packet) {
+      if (endpoint_bytes_per_packet && endpoint_bytes_per_packet >= config_bytes_per_packet) {
         /* Transfers will be at most one frame long: Divide the maximum frame size
          * by the size of the endpoint and round up */
         packets_per_transfer = _uvc_iso_packets_per_transfer(
             ctrl->dwMaxVideoFrameSize, endpoint_bytes_per_packet);
         
-        total_transfer_size = packets_per_transfer * endpoint_bytes_per_packet;
         break;
       }
     }
@@ -1241,48 +1275,37 @@ uvc_error_t uvc_stream_start(
       goto fail;
     }
 
-    /* Set up the transfers */
-    for (transfer_id = 0; transfer_id < LIBUVC_NUM_TRANSFER_BUFS; ++transfer_id) {
-      transfer = libusb_alloc_transfer(packets_per_transfer);
-      strmh->transfers[transfer_id] = transfer;      
-      strmh->transfer_bufs[transfer_id] = malloc(total_transfer_size);
-
-      libusb_fill_iso_transfer(
-        transfer, strmh->devh->usb_devh, format_desc->parent->bEndpointAddress,
-        strmh->transfer_bufs[transfer_id],
-        total_transfer_size, packets_per_transfer, _uvc_stream_callback, (void*) strmh, 5000);
-
-      libusb_set_iso_packet_lengths(transfer, endpoint_bytes_per_packet);
+    uint8_t address = format_desc->parent->bEndpointAddress;
+#ifdef __ANDROID__
+    ret = UVC_ERROR_NOT_SUPPORTED;
+    if (strmh->frame_format == UVC_FRAME_FORMAT_MJPEG && endpoint->bInterval == 1 &&
+        libusb_get_device_speed(libusb_get_device(strmh->devh->usb_devh)) >= LIBUSB_SPEED_HIGH) {
+      ret = _uvc_start_batched_iso(strmh, address, endpoint_bytes_per_packet,
+                                   packets_per_transfer, ctrl->dwMaxVideoFrameSize);
+#if defined(__ANDROID_API__)
+      if (ret != UVC_ERROR_NOT_SUPPORTED) {
+        size_t chosen_packets = ret == UVC_SUCCESS ? UVC_ANDROID_ISO_BATCH_PACKETS : packets_per_transfer;
+        __android_log_print(ANDROID_LOG_DEBUG, "libuvc",
+                           "ISO packets per transfer: %zu (probe status %d)", chosen_packets, ret);
+      }
+#endif
     }
+    if (ret != UVC_SUCCESS)
+#endif
+      ret = _uvc_start_transfers(strmh, address, endpoint_bytes_per_packet, packets_per_transfer,
+          packets_per_transfer * endpoint_bytes_per_packet, LIBUVC_NUM_TRANSFER_BUFS);
   } else {
-    for (transfer_id = 0; transfer_id < LIBUVC_NUM_TRANSFER_BUFS;
-        ++transfer_id) {
-      transfer = libusb_alloc_transfer(0);
-      strmh->transfers[transfer_id] = transfer;
-      strmh->transfer_bufs[transfer_id] = malloc (
-          strmh->cur_ctrl.dwMaxPayloadTransferSize );
-      libusb_fill_bulk_transfer ( transfer, strmh->devh->usb_devh,
-          format_desc->parent->bEndpointAddress,
-          strmh->transfer_bufs[transfer_id],
-          strmh->cur_ctrl.dwMaxPayloadTransferSize, _uvc_stream_callback,
-          ( void* ) strmh, 5000 );
-    }
+    ret = _uvc_start_transfers(strmh, format_desc->parent->bEndpointAddress, 0, 0,
+        ctrl->dwMaxPayloadTransferSize, LIBUVC_NUM_TRANSFER_BUFS);
   }
+  if (ret != UVC_SUCCESS) goto fail;
 
   strmh->user_cb = cb;
   strmh->user_ptr = user_ptr;
-
-  /* If the user wants it, set up a thread that calls the user's function
-   * with the contents of each frame.
-   */
-  if (cb) {
-    pthread_create(&strmh->cb_thread, NULL, _uvc_user_caller, (void*) strmh);
-  }
-
-  ret = _uvc_submit_transfers(strmh);
-  if (ret != UVC_SUCCESS) {
-    /* Wake and join the callback thread even though no transfer was queued. */
+  if (cb && pthread_create(&strmh->cb_thread, NULL, _uvc_user_caller, strmh) != 0) {
+    strmh->user_cb = NULL;
     uvc_stream_stop(strmh);
+    ret = UVC_ERROR_OTHER;
   }
 
   UVC_EXIT(ret);
